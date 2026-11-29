@@ -13,7 +13,7 @@ The format follows Keep a Changelog, and this project uses Semantic Versioning.
 
 ### 新機能
 
-- 読み取り系コマンド: `doctor`、`version`、`service-status`、`account`、`markets`、`market`、`history`、`probability`、`categories`、`labels`、`entries`、`sold`、`results`、`entry-status`、`rewards`、`login-bonus`、`missions`、`streak`、`leaderboard`、`rank`、`notices`、`notifications`、`faq`、`claim-estimate`、`sell-quote`、`endpoints`、`not-headless`、`mcp-status`、`paths`、`config`。
+- 読み取り系コマンド: `doctor`、`version`、`service-status`、`account`、`markets`、`market`、`history`、`probability`、`categories`、`labels`、`entries`、`sold`、`results`、`entry-status`、`rewards`、`login-bonus`、`missions`、`streak`、`leaderboard`、`rank`、`notices`、`notifications`、`faq`、`claim-estimate`、`sell-quote`、`endpoints`、`mcp-status`、`paths`、`config`。読み取り専用の `not-headless` は診断系に分類した。
 - 獲得系・操作系コマンド: `enter`、`claim-entry`、`sell`、`claim-prize`、`claim-all`、`receive-bonus`、`claim-mission`、`redeem-coupon`、`bookmark`、`read-notifications`。
 - 認証コマンド: `auth status`（値非表示で長さのみ）、`auth import-token`、`auth logout`。
 - `--table` による CJK 表示幅対応・切り詰め無しの表出力。既定は JSON。
