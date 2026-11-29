@@ -60,7 +60,7 @@ READ COMMANDS
   faq                 FAQ sections and items
   claim-estimate      bulk prize claim preview
   sell-quote          sale preview for one entry (--entry-id)
-  endpoints           static endpoint inventory with the measured status of each
+  endpoints           static endpoint inventory: measured status, or unmeasured
   mcp-status          what `mcp` exposes (tools, write gating, limits)
   paths               resolved config/state paths without touching the network
 

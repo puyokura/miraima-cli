@@ -10,10 +10,11 @@ analyzed package.
 
 ## What works headlessly, and what does not
 
-Read-only paths fall into two groups, and `miraima endpoints` shows which is
-which. Probed without a credential, some paths answered `200` (public) and some
-`401` (the route exists and needs auth); the remainder are marked `unmeasured`
-because no such probe was made. Nothing in that table is guessed. Award paths
+Read-only paths fall into three groups, and `miraima endpoints` shows which is
+which. Probed without a credential, some paths answered `200` (public), some
+`401` (the route exists and needs auth), and two answered `400` (the route
+exists and rejected the probe's parameters). The remainder are marked
+`unmeasured` because no such probe was made. Nothing in that table is guessed. Award paths
 work only when the award is decided server-side from data the client already
 sends. Anything that depends on a device-bound SDK (ad-view attestation, SMS,
 LINE, Coincheck identity, camera or photo picker) is deliberately **not**
@@ -70,7 +71,10 @@ Read (no confirmation needed):
 `probability`, `categories`, `labels`, `entries`, `sold`, `results`,
 `entry-status`, `rewards`, `login-bonus`, `missions`, `streak`, `leaderboard`,
 `rank`, `notices`, `notifications`, `faq`, `claim-estimate`, `sell-quote`,
-`endpoints`, `not-headless`, `mcp-status`, `paths`, `config`.
+`endpoints`, `mcp-status`, `paths`, `config`.
+
+Diagnostics and inventory: `not-headless` (read-only, no credential needed),
+`mcp-status`, `paths`, `config`.
 
 Write (confirmation required):
 
@@ -79,7 +83,7 @@ Write (confirmation required):
 
 Auth:
 
-`auth status`, `auth import-token`, `auth logout`.
+`auth status`, `auth import-token`, `auth logout`. `import-token` takes the token from `--token` or `--stdin`, accepts an optional `--refresh-token`, and never sends the refresh value anywhere.
 
 ### Output
 
