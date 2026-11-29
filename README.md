@@ -78,7 +78,9 @@ Diagnostics and inventory: `not-headless` (read-only, no credential needed),
 
 Write (confirmation required):
 
-`enter`, `claim-entry`, `sell`, `claim-prize`, `claim-all`, `receive-bonus`,
+`enter` (without `--points` it spends the daily allowance; with a positive
+`--points` it buys score, and the amount is sent as a decimal string because the
+service requires that type), `claim-entry`, `sell`, `claim-prize`, `claim-all`, `receive-bonus`,
 `claim-mission`, `redeem-coupon`, `bookmark`, `read-notifications`.
 
 Auth:

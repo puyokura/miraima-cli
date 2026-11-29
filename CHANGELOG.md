@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 The format follows Keep a Changelog, and this project uses Semantic Versioning.
 
+## 0.1.1 - 2026-11-29
+
+### 変更点
+
+- `enter` が送るリクエストボディを実サーバーのスキーマに合わせて修正した。無料枠での参加は `type: "free"` かつ金額なし、ポイント購入は `type: "freePoints"` かつ `freePoints` を文字列で送る。従来は常に `type: "freePoints"` と数値の金額を送っており、400（`Expected string, received number`）で必ず失敗していた。
+
+### 新機能
+
+- なし（挙動の修正のみ）。
+
+### 注意点
+
+- `--points` を省略、または 0 を指定した場合は無料枠モードになる。サーバーは 0 ポイントの購入を「non-positive」として拒否するため、0 を購入扱いで送らない。
+- 参加は実アカウントの状態（無料枠の残数・保有ポイント）を変える。`--dry-run` は送信せず内容だけを返し、実行には `yes` か `--yes` が必要。
+
 ## 0.1.0 - 2026-11-29
 
 ### 変更点

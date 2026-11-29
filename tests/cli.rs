@@ -158,6 +158,75 @@ fn write_with_yes_sends_exactly_one_request() {
 }
 
 #[test]
+fn enter_sends_free_mode_without_an_amount() {
+    // Regression for issue #1: the service rejects the entry body when the
+    // amount is a number, and it does not accept `freePoints` at all for the
+    // allowance-backed entry. The request must therefore carry type "free"
+    // and no amount field.
+    let dir = sandbox("enter-free");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![(
+        "/prediction-market/entries".into(),
+        Route::new(
+            201,
+            r#"{"predictionMarketEntry":{"id":"e-1","type":"free"}}"#,
+        ),
+    )]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &["--yes", "enter", "--market-id", "m-1", "--choice-id", "c-1"],
+    );
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let writes = mock.writes();
+    assert_eq!(writes.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&writes[0].body).expect("json body");
+    assert_eq!(body["type"], "free", "{body}");
+    assert!(
+        body.get("freePoints").is_none(),
+        "no amount for the allowance path: {body}"
+    );
+    assert_eq!(body["predictionMarketId"], "m-1");
+    assert_eq!(body["predictionMarketChoiceId"], "c-1");
+}
+
+#[test]
+fn enter_sends_a_points_purchase_as_a_decimal_string() {
+    let dir = sandbox("enter-points");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![(
+        "/prediction-market/entries".into(),
+        Route::new(
+            201,
+            r#"{"predictionMarketEntry":{"id":"e-2","type":"freePoints"}}"#,
+        ),
+    )]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &[
+            "--yes",
+            "enter",
+            "--market-id",
+            "m-1",
+            "--choice-id",
+            "c-1",
+            "--points",
+            "10",
+        ],
+    );
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let writes = mock.writes();
+    let body: serde_json::Value = serde_json::from_str(&writes[0].body).expect("json body");
+    assert_eq!(body["type"], "freePoints", "{body}");
+    assert!(
+        body["freePoints"].is_string(),
+        "amount must be a string: {body}"
+    );
+    assert_eq!(body["freePoints"], "10");
+}
+
+#[test]
 fn server_error_on_write_is_classified_as_rejected() {
     let dir = sandbox("rejected");
     std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");

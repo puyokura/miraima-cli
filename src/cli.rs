@@ -65,7 +65,7 @@ READ COMMANDS
   paths               resolved config/state paths without touching the network
 
 WRITE COMMANDS (require `yes` or --yes; --dry-run previews)
-  enter               join a market (--market-id --choice-id --points)
+  enter               join a market (--market-id --choice-id [--points N])
   claim-entry         claim a free entry (--entry-id)
   sell                sell a position (--entry-id)
   claim-prize         claim a settled prize (--market-id --entry-id)

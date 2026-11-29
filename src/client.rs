@@ -376,19 +376,8 @@ impl Client {
         app_lovin_token: Option<&str>,
     ) -> Result<Value, OpError> {
         self.require_token()?;
-        // Body field names were observed on the wire as:
-        // type, predictionMarketId, predictionMarketChoiceId, freePoints, appLovinToken.
-        let mut body = Map::new();
-        body.insert("type".into(), json!("freePoints"));
-        body.insert("predictionMarketId".into(), json!(market_id));
-        body.insert("predictionMarketChoiceId".into(), json!(choice_id));
-        if let Some(p) = points {
-            body.insert("freePoints".into(), json!(p));
-        }
-        if let Some(t) = app_lovin_token {
-            body.insert("appLovinToken".into(), json!(t));
-        }
-        self.write("POST", wire::ENTRY_CREATE, &Value::Object(body))
+        let body = entry_body(market_id, choice_id, points, app_lovin_token);
+        self.write("POST", wire::ENTRY_CREATE, &body)
     }
 
     pub fn entry_claim(&self, entry_id: &str) -> Result<Value, OpError> {
@@ -466,5 +455,72 @@ impl Client {
         self.require_token()?;
         let path = fill(wire::BOOKMARK_ADD, "marketId", market_id);
         self.write("POST", &path, &json!({}))
+    }
+}
+
+/// Build the body for `POST /prediction-market/entries`.
+///
+/// The one path carries two different bodies, and the app sends them as two
+/// different DTOs: spending the daily allowance sends `type: "free"` with no
+/// amount, while buying score sends `type: "freePoints"` with `freePoints` as a
+/// decimal string. A JSON number is rejected by the schema, so the amount is
+/// always serialised as a string.
+pub fn entry_body(
+    market_id: &str,
+    choice_id: &str,
+    points: Option<i64>,
+    app_lovin_token: Option<&str>,
+) -> Value {
+    let spend = points.filter(|p| *p > 0);
+    let mut body = Map::new();
+    match spend {
+        Some(p) => {
+            body.insert("type".into(), json!("freePoints"));
+            body.insert("freePoints".into(), json!(p.to_string()));
+        }
+        None => {
+            body.insert("type".into(), json!("free"));
+        }
+    }
+    body.insert("predictionMarketId".into(), json!(market_id));
+    body.insert("predictionMarketChoiceId".into(), json!(choice_id));
+    if let Some(t) = app_lovin_token {
+        body.insert("appLovinToken".into(), json!(t));
+    }
+    Value::Object(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_body_uses_free_mode_without_an_amount() {
+        let body = entry_body("m", "c", None, None);
+        assert_eq!(body["type"], "free");
+        assert!(body.get("freePoints").is_none(), "{body}");
+    }
+
+    #[test]
+    fn entry_body_sends_the_amount_as_a_decimal_string() {
+        let body = entry_body("m", "c", Some(10), None);
+        assert_eq!(body["type"], "freePoints");
+        assert_eq!(body["freePoints"], "10");
+        assert!(body["freePoints"].is_string(), "{body}");
+    }
+
+    #[test]
+    fn entry_body_treats_zero_points_as_free_mode() {
+        // 0 is not a purchase; the service rejects it as "non-positive".
+        let body = entry_body("m", "c", Some(0), None);
+        assert_eq!(body["type"], "free");
+        assert!(body.get("freePoints").is_none(), "{body}");
+    }
+
+    #[test]
+    fn entry_body_keeps_the_ad_token_when_supplied() {
+        let body = entry_body("m", "c", Some(5), Some("tok"));
+        assert_eq!(body["appLovinToken"], "tok");
+        assert_eq!(body["freePoints"], "5");
     }
 }
