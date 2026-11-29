@@ -1,0 +1,25 @@
+[package]
+name = "miraima"
+version = "0.1.0"
+edition = "2021"
+description = "Headless client for a prediction-market service, reconstructed from static analysis of a shipped Android package"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "miraima"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+unicode-width = "0.2"
+ureq = { version = "3", features = ["rustls"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

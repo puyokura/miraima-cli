@@ -1,0 +1,470 @@
+//! Operations over the reconstructed API.
+//!
+//! Every operation names the endpoint constant it uses (see `wire`), so an
+//! auditor can map a CLI command or MCP tool straight back to the measured
+//! endpoint table. Writes never retry; their failures are classified as
+//! *not sent* (safe to retry) or *unknown result* (do NOT retry).
+
+use std::path::PathBuf;
+
+use serde_json::{json, Map, Value};
+
+use crate::config::{Config, Session};
+use crate::http::{fill, Http, HttpError, SendState};
+use crate::wire;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failed {
+    /// Nothing was sent; the caller may retry.
+    NotSent,
+    /// The server may have processed the request. Never automatically retry.
+    Unknown,
+    /// Authentication is missing or rejected.
+    Auth,
+    /// The service rejected the request (validation or server error).
+    Rejected,
+    /// Local problem: config, arguments, or file access.
+    Local,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpError {
+    pub message: String,
+    pub failed: Failed,
+    pub status: Option<u16>,
+    pub detail: Option<Value>,
+}
+
+impl OpError {
+    pub fn local(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            failed: Failed::Local,
+            status: None,
+            detail: None,
+        }
+    }
+
+    pub fn auth(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            failed: Failed::Auth,
+            status: Some(401),
+            detail: None,
+        }
+    }
+
+    /// Map a transport error onto the caller-facing classification.
+    ///
+    /// The `SendState` is the only thing that decides between "definitely not
+    /// sent" and "may have been delivered". A write does not get to be
+    /// classified `Unknown` merely because it is a write: if the connection was
+    /// refused, no byte left the client and retrying is safe. Conversely a
+    /// timeout on any method is treated as unknown, because the server may have
+    /// processed it before the client gave up.
+    pub fn from_http(err: HttpError, _write: bool, path: &str) -> Self {
+        match err {
+            HttpError::Auth => Self::auth(format!("authentication required for {path}")),
+            HttpError::Status { code, body } => Self {
+                message: format!("service returned {code} for {path}"),
+                failed: Failed::Rejected,
+                status: Some(code),
+                detail: serde_json::from_str(&body).ok(),
+            },
+            HttpError::Transport(state) => {
+                let not_sent = state == SendState::NotSent;
+                Self {
+                    message: format!(
+                        "transport failure for {path}: {}",
+                        if not_sent {
+                            "request not sent (retry is safe)"
+                        } else {
+                            "request may have been delivered (do not retry)"
+                        }
+                    ),
+                    failed: if not_sent {
+                        Failed::NotSent
+                    } else {
+                        Failed::Unknown
+                    },
+                    status: None,
+                    detail: None,
+                }
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "error": {
+                "message": self.message,
+                "classification": match self.failed {
+                    Failed::NotSent => "not_sent_retryable",
+                    Failed::Unknown => "unknown_result_do_not_retry",
+                    Failed::Auth => "auth_failed",
+                    Failed::Rejected => "rejected",
+                    Failed::Local => "local_error",
+                },
+                "status": self.status,
+                "detail": self.detail,
+            }
+        })
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self.failed {
+            Failed::NotSent => 4,
+            Failed::Unknown => 5,
+            Failed::Auth => 3,
+            Failed::Rejected => 6,
+            Failed::Local => 2,
+        }
+    }
+}
+
+pub struct Client {
+    pub http: Http,
+    pub config: Config,
+    /// Where the config was read from, and whether it existed.
+    pub config_path: PathBuf,
+    pub config_source: &'static str,
+    pub config_exists: bool,
+    pub session_path: PathBuf,
+    pub session_source: &'static str,
+    pub session: Option<Session>,
+}
+
+impl Client {
+    pub fn new(config: Config, session_path: PathBuf, session: Option<Session>) -> Self {
+        let token = session.as_ref().map(|s| s.access_token.clone());
+        let http = Http::new(&config.base_url, token);
+        Self {
+            http,
+            config,
+            config_path: PathBuf::new(),
+            config_source: "unknown",
+            config_exists: false,
+            session_path,
+            session_source: "unknown",
+            session,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        if self.config_path.as_os_str().is_empty() {
+            crate::config::config_path(None).0
+        } else {
+            self.config_path.clone()
+        }
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.session_path.clone()
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.session
+            .as_ref()
+            .map(|s| !s.access_token.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, OpError> {
+        let resp = self
+            .http
+            .get(path, query)
+            .map_err(|e| OpError::from_http(e, false, path))?;
+        Ok(resp.body)
+    }
+
+    fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value, OpError> {
+        let resp = match method {
+            "POST" => self.http.post(path, body),
+            "PUT" => self.http.put(path, body),
+            other => return Err(OpError::local(format!("unsupported method {other}"))),
+        }
+        .map_err(|e| OpError::from_http(e, true, path))?;
+        Ok(resp.body)
+    }
+
+    fn require_token(&self) -> Result<(), OpError> {
+        if self.has_token() {
+            Ok(())
+        } else {
+            Err(OpError::auth(
+                "no token stored; run `auth import-token` first",
+            ))
+        }
+    }
+
+    // ---- read operations -------------------------------------------------
+
+    pub fn version(&self) -> Result<Value, OpError> {
+        Ok(json!({ "version": env!("CARGO_PKG_VERSION") }))
+    }
+
+    pub fn service_version(&self) -> Result<Value, OpError> {
+        self.get(wire::APP_VERSION, &[])
+    }
+
+    pub fn maintenance(&self) -> Result<Value, OpError> {
+        self.get(wire::MAINTENANCE, &[])
+    }
+
+    pub fn feature_flags(&self) -> Result<Value, OpError> {
+        self.get(wire::FEATURE_FLAGS, &[])
+    }
+
+    pub fn me(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::USER_ME, &[])
+    }
+
+    pub fn markets(&self, page: u32, per: u32, status: Option<&str>) -> Result<Value, OpError> {
+        let mut q: Vec<(&str, String)> = vec![("page", page.to_string()), ("per", per.to_string())];
+        if let Some(s) = status {
+            q.push(("status", s.to_string()));
+        }
+        if let Some(lang) = &self.config.lang {
+            q.push(("lang", lang.clone()));
+        }
+        self.get(wire::MARKET_LIST, &q)
+    }
+
+    pub fn market(&self, id: &str) -> Result<Value, OpError> {
+        let path = fill(wire::MARKET_DETAIL, "id", id);
+        // `lang` was measured as optional here (200 with and without it), so it
+        // is only sent when the operator configured one. The service accepts
+        // only `en`; an unset value selects the Japanese labels.
+        let mut q: Vec<(&str, String)> = Vec::new();
+        if let Some(lang) = &self.config.lang {
+            q.push(("lang", lang.clone()));
+        }
+        self.get(&path, &q)
+    }
+
+    pub fn market_history(&self, id: &str, length: &str) -> Result<Value, OpError> {
+        let path = fill(wire::MARKET_HISTORY, "id", id);
+        // `marketLength` is a closed enum, measured from the validation message:
+        // '1H' | '6H' | '1D' | '1WEEK' | '1MONTH' | 'ALL'.
+        self.get(&path, &[("marketLength", length.to_string())])
+    }
+
+    pub fn market_probability(&self, id: &str, minutes: u32) -> Result<Value, OpError> {
+        let path = fill(wire::MARKET_PROBABILITY, "id", id);
+        self.get(&path, &[("minutes", minutes.to_string())])
+    }
+
+    pub fn categories(&self) -> Result<Value, OpError> {
+        self.get(wire::MARKET_CATEGORIES, &[])
+    }
+
+    pub fn labels(&self) -> Result<Value, OpError> {
+        self.get(wire::MARKET_LABELS, &[])
+    }
+
+    pub fn entries(&self, page: u32, per: u32, order_by: Option<&str>) -> Result<Value, OpError> {
+        self.require_token()?;
+        let mut q = vec![("page", page.to_string()), ("per", per.to_string())];
+        if let Some(o) = order_by {
+            q.push(("orderBy", o.to_string()));
+        }
+        self.get(wire::MY_ENTRIES, &q)
+    }
+
+    pub fn sold_entries(&self, page: u32, per: u32) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(
+            wire::SOLD_ENTRIES,
+            &[("page", page.to_string()), ("per", per.to_string())],
+        )
+    }
+
+    pub fn results(&self, page: u32, per: u32, unclaimed_only: bool) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(
+            wire::MY_RESULTS,
+            &[
+                ("page", page.to_string()),
+                ("per", per.to_string()),
+                ("unclaimedOnly", unclaimed_only.to_string()),
+            ],
+        )
+    }
+
+    pub fn entry_status(&self, market_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::ENTRY_STATUS, "marketId", market_id);
+        self.get(&path, &[("marketId", market_id.to_string())])
+    }
+
+    pub fn rewards(&self, page: u32, per: u32) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(
+            wire::REWARD_HISTORY,
+            &[("page", page.to_string()), ("per", per.to_string())],
+        )
+    }
+
+    pub fn login_bonus(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::LOGIN_BONUS, &[])
+    }
+
+    pub fn missions(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::TUTORIAL_BONUSES, &[])
+    }
+
+    pub fn streak(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::ENTRY_STREAK, &[])
+    }
+
+    pub fn leaderboard(
+        &self,
+        period: &str,
+        category: &str,
+        page: u32,
+        per: u32,
+    ) -> Result<Value, OpError> {
+        // Both parameters are required and closed enums, measured:
+        // period: daily | weekly | monthly | all, category: usedPoints | earnedPoints.
+        self.get(
+            wire::LEADERBOARD_GLOBAL,
+            &[
+                ("period", period.to_string()),
+                ("category", category.to_string()),
+                ("page", page.to_string()),
+                ("per", per.to_string()),
+            ],
+        )
+    }
+
+    pub fn my_rank(&self, period: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::LEADERBOARD_ME, &[("period", period.to_string())])
+    }
+
+    pub fn notices(&self) -> Result<Value, OpError> {
+        self.get(wire::OPERATOR_NOTICES, &[])
+    }
+
+    pub fn notifications(&self, per: u32) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::USER_NOTIFICATIONS, &[("per", per.to_string())])
+    }
+
+    pub fn faq(&self) -> Result<Value, OpError> {
+        let sections = self.get(wire::FAQ_SECTIONS, &[])?;
+        let items = self.get(wire::FAQ_ITEMS, &[])?;
+        Ok(json!({ "sections": sections, "items": items }))
+    }
+
+    // ---- write operations -----------------------------------------------
+
+    /// Preview of a write. `dry_run` never touches the network.
+    pub fn preview(method: &str, path: &str) -> Value {
+        json!({ "dry_run": true, "method": method, "path": path, "sent": false })
+    }
+
+    pub fn entry_create(
+        &self,
+        market_id: &str,
+        choice_id: &str,
+        points: Option<i64>,
+        app_lovin_token: Option<&str>,
+    ) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Body field names were observed on the wire as:
+        // type, predictionMarketId, predictionMarketChoiceId, freePoints, appLovinToken.
+        let mut body = Map::new();
+        body.insert("type".into(), json!("freePoints"));
+        body.insert("predictionMarketId".into(), json!(market_id));
+        body.insert("predictionMarketChoiceId".into(), json!(choice_id));
+        if let Some(p) = points {
+            body.insert("freePoints".into(), json!(p));
+        }
+        if let Some(t) = app_lovin_token {
+            body.insert("appLovinToken".into(), json!(t));
+        }
+        self.write("POST", wire::ENTRY_CREATE, &Value::Object(body))
+    }
+
+    pub fn entry_claim(&self, entry_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::ENTRY_CLAIM, "id", entry_id);
+        // Claim body fields observed on the wire: type, prizeType, appLovinToken.
+        let body = json!({ "type": "free" });
+        self.write("POST", &path, &body)
+    }
+
+    pub fn sell_quote(&self, entry_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::ENTRY_SELL_QUOTE, "entryId", entry_id);
+        self.get(&path, &[])
+    }
+
+    pub fn entry_sell(&self, entry_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::ENTRY_SELL, "entryId", entry_id);
+        // Sell body field observed on the wire: pointsType.
+        self.write("POST", &path, &json!({ "pointsType": "freePoints" }))
+    }
+
+    pub fn claim_prize(&self, market_id: &str, entry_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::CLAIM_PRIZE, "predictionMarketId", market_id);
+        // Claim-prize body fields observed on the wire: entryId, prizeType, appLovinToken.
+        self.write(
+            "PUT",
+            &path,
+            &json!({ "entryId": entry_id, "prizeType": "points" }),
+        )
+    }
+
+    pub fn claim_all_prizes(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Bulk claim body field observed on the wire: pointType.
+        self.write(
+            "POST",
+            wire::CLAIM_ALL_PRIZES,
+            &json!({ "pointType": "freePoints" }),
+        )
+    }
+
+    pub fn claim_prizes_estimate(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        self.get(wire::CLAIM_PRIZES_ESTIMATE, &[])
+    }
+
+    pub fn login_bonus_receive(&self) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Login-bonus body field observed on the wire: appLovinToken (nullable).
+        self.write("POST", wire::LOGIN_BONUS_RECEIVE, &json!({}))
+    }
+
+    pub fn mission_claim(&self, step: u32) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Tutorial bonus body field observed on the wire: step (int).
+        self.write("POST", wire::TUTORIAL_BONUS_CLAIM, &json!({ "step": step }))
+    }
+
+    pub fn coupon_redeem(&self, code: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Coupon body field observed on the wire: code.
+        self.write("POST", wire::COUPON_REDEEM, &json!({ "code": code }))
+    }
+
+    pub fn mark_notifications_read(&self, ids: &[String]) -> Result<Value, OpError> {
+        self.require_token()?;
+        // Notification-read body field observed on the wire: ids (array).
+        self.write("POST", wire::NOTIFICATIONS_READ, &json!({ "ids": ids }))
+    }
+
+    pub fn bookmark_add(&self, market_id: &str) -> Result<Value, OpError> {
+        self.require_token()?;
+        let path = fill(wire::BOOKMARK_ADD, "marketId", market_id);
+        self.write("POST", &path, &json!({}))
+    }
+}

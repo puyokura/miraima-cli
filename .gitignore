@@ -1,0 +1,19 @@
+# Local analysis working files and extracted evidence are not published.
+analysis/
+# Package samples and extraction scratch.
+work/
+tmp/
+*.xapk
+*.apk
+*.apkm
+*.apks
+*.aab
+# Build output.
+target/
+# Per-session state and local configuration never ship.
+session.json
+config.toml
+.issue/
+.rea/
+# Local agent instruction file: not part of the deliverable.
+AGENTS.md

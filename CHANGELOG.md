@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows Keep a Changelog, and this project uses Semantic Versioning.
+
+## 0.1.0 - 2026-11-29
+
+### 変更点
+
+- 単一の Rust バイナリとして、CLI と MCP over stdio サーバーを同居させた初回実装。
+- 認証は Web セッションの流用ではなく、`/user/me` による検証を通過したトークンだけを保存する取り込み方式（`--stdin`、`--dry-run` 対応）。
+- 状態を変える操作はすべて、CLI では `yes` 完全一致の確認プロンプト（`--yes` で省略可）、MCP では `confirm: true` を必須にした。
+
+### 新機能
+
+- 読み取り系コマンド: `doctor`、`version`、`service-status`、`account`、`markets`、`market`、`history`、`probability`、`categories`、`labels`、`entries`、`sold`、`results`、`entry-status`、`rewards`、`login-bonus`、`missions`、`streak`、`leaderboard`、`rank`、`notices`、`notifications`、`faq`、`claim-estimate`、`sell-quote`、`endpoints`、`not-headless`、`mcp-status`、`paths`、`config`。
+- 獲得系・操作系コマンド: `enter`、`claim-entry`、`sell`、`claim-prize`、`claim-all`、`receive-bonus`、`claim-mission`、`redeem-coupon`、`bookmark`、`read-notifications`。
+- 認証コマンド: `auth status`（値非表示で長さのみ）、`auth import-token`、`auth logout`。
+- `--table` による CJK 表示幅対応・切り詰め無しの表出力。既定は JSON。
+- 終了コードで「未送信（再試行可）」「結果不明（二重送信防止）」「認証失敗」「サービス拒否」を分離し、送信系は自動リトライしない。
+- OS 標準設定ディレクトリへの `config.toml` / セッション保存。`--config` / `--state` / 環境変数で上書き可能。
+- MCP は 35 ツールを公開し、各 `tools/call` を専用スレッドで実行するため、長時間のツールが `ping` や `tools/list` を阻害しない。stdin 切断時は実行中ツールを drain して応答を取りこぼさない。
+
+### 注意点
+
+- 非公式の独立実装であり、サービス提供元とは関係がない。利用は各自の責任で行う。
+- ヘッドレスで完結しない経路（広告視聴のサーバー側検証、ポイント交換、SMS/LINE 本人確認、画像アップロード等）は実装していない。理由は `miraima not-headless` が返す。
+- トークン取り込みは、検証に失敗した値を保存しない。リフレッシュトークンの正しい送信形は実測で確定できおらず、本版は自動更新を行わない（`--refresh-token` で渡した値は保存されるが、送信には一切使わない）。
+- 実アカウントの状態を変える書き込みは、確認プロンプト（MCP では `confirm: true`）を経由しない限り送信されない。
