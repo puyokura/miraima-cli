@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 The format follows Keep a Changelog, and this project uses Semantic Versioning.
 
+## 0.1.2 - 2026-11-30
+
+### 変更点
+
+- `claim-all` の HTTP メソッドを POST から PUT に修正した。サービスはこのパスを PUT でのみ受け付け、POST は 404 を返していた。
+- `claim-prize` が送る `prizeType` を、サービスのスキーマが受理する `FreePoints` / `RedeemablePoints` に修正した。従来は小文字の `points` を送っていたため 400 で拒否されていた。
+- `claim-prize` と MCP の `claim_prize` に受け取り通貨の指定を追加した（`--prize-type`、既定は `FreePoints`）。未知の値は送信前にローカルエラー（exit 2）で止める。
+
+### 新機能
+
+- `--prize-type`（MCP は `prize_type`）で受け取り通貨を選べるようにした。
+
+### 注意点
+
+- `claim-all` は未受取の賞金をまとめて受け取る。受取済みの状態で再実行しても `{count: 0}` を返すだけで失敗しない。
+- 受け取りは実アカウントの残高を変える。`--dry-run` は送信せず内容だけを返す。
+
 ## 0.1.1 - 2026-11-29
 
 ### 変更点

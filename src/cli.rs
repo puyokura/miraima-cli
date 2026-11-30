@@ -68,7 +68,7 @@ WRITE COMMANDS (require `yes` or --yes; --dry-run previews)
   enter               join a market (--market-id --choice-id [--points N])
   claim-entry         claim a free entry (--entry-id)
   sell                sell a position (--entry-id)
-  claim-prize         claim a settled prize (--market-id --entry-id)
+  claim-prize         claim a settled prize (--market-id --entry-id [--prize-type FreePoints|RedeemablePoints])
   claim-all           claim every claimable prize
   receive-bonus       claim the login bonus
   claim-mission       claim a mission bonus (--step)
@@ -678,7 +678,7 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
         }
         "claim-prize" => {
             rt.args
-                .reject_unknown(&["market-id", "entry-id"])
+                .reject_unknown(&["market-id", "entry-id", "prize-type"])
                 .map_err(OpError::local)?;
             let market = rt
                 .args
@@ -688,10 +688,12 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .args
                 .flag("entry-id")
                 .ok_or_else(|| OpError::local("--entry-id is required"))?;
+            let prize_type = crate::client::prize_type(rt.args.flag("prize-type").as_deref())
+                .map_err(OpError::local)?;
             write_gate(
                 rt,
                 "claim this prize",
-                || c.claim_prize(&market, &entry),
+                || c.claim_prize(&market, &entry, prize_type),
                 Client::preview("PUT", crate::wire::CLAIM_PRIZE),
             )
         }
@@ -699,7 +701,7 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
             rt,
             "claim every claimable prize",
             || c.claim_all_prizes(),
-            Client::preview("POST", crate::wire::CLAIM_ALL_PRIZES),
+            Client::preview("PUT", crate::wire::CLAIM_ALL_PRIZES),
         ),
         "receive-bonus" => write_gate(
             rt,

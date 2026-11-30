@@ -227,6 +227,110 @@ fn enter_sends_a_points_purchase_as_a_decimal_string() {
 }
 
 #[test]
+fn claim_prize_sends_the_enum_the_service_accepts() {
+    // Regression for issue #2: the schema accepts FreePoints /
+    // RedeemablePoints, and the lowercase "points" is rejected.
+    let dir = sandbox("claim-prize");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![(
+        "/prediction-market/m-1/claim-prize".into(),
+        Route::new(200, r#"{"points":"10"}"#),
+    )]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &[
+            "--yes",
+            "claim-prize",
+            "--market-id",
+            "m-1",
+            "--entry-id",
+            "e-1",
+        ],
+    );
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let writes = mock.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "PUT");
+    let body: serde_json::Value = serde_json::from_str(&writes[0].body).expect("json body");
+    assert_eq!(body["prizeType"], "FreePoints", "{body}");
+    assert_eq!(body["entryId"], "e-1");
+}
+
+#[test]
+fn claim_prize_honours_the_prize_type_option() {
+    let dir = sandbox("claim-prize-redeemable");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![(
+        "/prediction-market/m-1/claim-prize".into(),
+        Route::new(200, r#"{"points":"10"}"#),
+    )]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &[
+            "--yes",
+            "claim-prize",
+            "--market-id",
+            "m-1",
+            "--entry-id",
+            "e-1",
+            "--prize-type",
+            "RedeemablePoints",
+        ],
+    );
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let body: serde_json::Value = serde_json::from_str(&mock.writes()[0].body).expect("json body");
+    assert_eq!(body["prizeType"], "RedeemablePoints", "{body}");
+}
+
+#[test]
+fn claim_prize_rejects_an_unknown_prize_type_before_sending() {
+    let dir = sandbox("claim-prize-bad");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &[
+            "--yes",
+            "claim-prize",
+            "--market-id",
+            "m-1",
+            "--entry-id",
+            "e-1",
+            "--prize-type",
+            "points",
+        ],
+    );
+    assert_eq!(r.code, 2, "stderr={}", r.stderr);
+    assert_eq!(
+        mock.requests().len(),
+        0,
+        "a bad enum must not reach the service"
+    );
+}
+
+#[test]
+fn claim_all_uses_put_because_post_is_not_routed() {
+    // Regression for issue #2: the service answers POST with 404 and PUT with
+    // the claimed total.
+    let dir = sandbox("claim-all-put");
+    std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");
+    let mock = Mock::start(vec![(
+        "/prediction-market/claim-prizes".into(),
+        Route::new(200, r#"{"count":3,"points":"238"}"#),
+    )]);
+    let r = run(&dir, &mock.base, &["--yes", "claim-all"]);
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let writes = mock.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "PUT", "claim-all must use PUT");
+    let body: serde_json::Value = serde_json::from_str(&writes[0].body).expect("json body");
+    assert_eq!(body["pointType"], "freePoints");
+}
+
+#[test]
 fn server_error_on_write_is_classified_as_rejected() {
     let dir = sandbox("rejected");
     std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");

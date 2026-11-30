@@ -270,6 +270,7 @@ pub fn list() -> Value {
             schema(
                 json!({
                     "market_id": {"type": "string"}, "entry_id": {"type": "string"},
+                    "prize_type": {"type": "string", "enum": ["FreePoints", "RedeemablePoints"]},
                     "confirm": {"type": "boolean"}, "dry_run": {"type": "boolean"}
                 }),
                 &["market_id", "entry_id"],
@@ -497,14 +498,16 @@ pub fn call(client: &Client, params: &Value) -> Value {
                     s(&args, "market_id").ok_or_else(|| OpError::local("market_id is required"))?;
                 let entry =
                     s(&args, "entry_id").ok_or_else(|| OpError::local("entry_id is required"))?;
-                client.claim_prize(&market, &entry)
+                let prize_type = crate::client::prize_type(s(&args, "prize_type").as_deref())
+                    .map_err(OpError::local)?;
+                client.claim_prize(&market, &entry, prize_type)
             },
             Client::preview("PUT", crate::wire::CLAIM_PRIZE),
         ),
         "claim_all_prizes" => gated(
             &args,
             || client.claim_all_prizes(),
-            Client::preview("POST", crate::wire::CLAIM_ALL_PRIZES),
+            Client::preview("PUT", crate::wire::CLAIM_ALL_PRIZES),
         ),
         "login_bonus_receive" => gated(
             &args,

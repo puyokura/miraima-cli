@@ -80,7 +80,9 @@ Write (confirmation required):
 
 `enter` (without `--points` it spends the daily allowance; with a positive
 `--points` it buys score, and the amount is sent as a decimal string because the
-service requires that type), `claim-entry`, `sell`, `claim-prize`, `claim-all`, `receive-bonus`,
+service requires that type), `claim-entry`, `sell`, `claim-prize`
+(`--prize-type FreePoints|RedeemablePoints`, default `FreePoints`), `claim-all`
+(PUT), `receive-bonus`,
 `claim-mission`, `redeem-coupon`, `bookmark`, `read-notifications`.
 
 Auth:

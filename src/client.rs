@@ -401,22 +401,33 @@ impl Client {
         self.write("POST", &path, &json!({ "pointsType": "freePoints" }))
     }
 
-    pub fn claim_prize(&self, market_id: &str, entry_id: &str) -> Result<Value, OpError> {
+    /// Claim one settled prize.
+    ///
+    /// `prize_type` is the settlement currency the schema accepts:
+    /// `FreePoints` or `RedeemablePoints`. The service rejects anything else
+    /// (measured), including the lowercase `points` this client used to send.
+    pub fn claim_prize(
+        &self,
+        market_id: &str,
+        entry_id: &str,
+        prize_type: &str,
+    ) -> Result<Value, OpError> {
         self.require_token()?;
         let path = fill(wire::CLAIM_PRIZE, "predictionMarketId", market_id);
-        // Claim-prize body fields observed on the wire: entryId, prizeType, appLovinToken.
-        self.write(
-            "PUT",
-            &path,
-            &json!({ "entryId": entry_id, "prizeType": "points" }),
-        )
+        let body = json!({ "entryId": entry_id, "prizeType": prize_type });
+        self.write("PUT", &path, &body)
     }
 
+    /// Claim every claimable prize at once.
+    ///
+    /// The method is PUT, not POST: the app declares this path twice with the
+    /// same annotation type and the service answers only PUT (measured: POST
+    /// answers 404, PUT answers the claimed total). `pointType` is the literal
+    /// `freePoints`.
     pub fn claim_all_prizes(&self) -> Result<Value, OpError> {
         self.require_token()?;
-        // Bulk claim body field observed on the wire: pointType.
         self.write(
-            "POST",
+            "PUT",
             wire::CLAIM_ALL_PRIZES,
             &json!({ "pointType": "freePoints" }),
         )
@@ -455,6 +466,22 @@ impl Client {
         self.require_token()?;
         let path = fill(wire::BOOKMARK_ADD, "marketId", market_id);
         self.write("POST", &path, &json!({}))
+    }
+}
+
+/// Resolve the settlement currency for a single-prize claim.
+///
+/// The service accepts exactly two values (measured from its validation error:
+/// `Expected 'FreePoints' | 'RedeemablePoints'`). Accepting the lowercase forms
+/// is a convenience for callers; anything else is rejected locally so a typo
+/// never reaches the wire.
+pub fn prize_type(arg: Option<&str>) -> Result<&'static str, String> {
+    match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("free") | Some("freepoints") => Ok("FreePoints"),
+        Some("redeemable") | Some("redeemablepoints") => Ok("RedeemablePoints"),
+        Some(other) => Err(format!(
+            "unknown prize type: {other} (expected FreePoints or RedeemablePoints)"
+        )),
     }
 }
 
@@ -515,6 +542,27 @@ mod tests {
         let body = entry_body("m", "c", Some(0), None);
         assert_eq!(body["type"], "free");
         assert!(body.get("freePoints").is_none(), "{body}");
+    }
+
+    #[test]
+    fn prize_type_defaults_to_free_points() {
+        assert_eq!(prize_type(None).unwrap(), "FreePoints");
+        assert_eq!(prize_type(Some("FreePoints")).unwrap(), "FreePoints");
+        assert_eq!(prize_type(Some("free")).unwrap(), "FreePoints");
+    }
+
+    #[test]
+    fn prize_type_accepts_redeemable() {
+        assert_eq!(
+            prize_type(Some("RedeemablePoints")).unwrap(),
+            "RedeemablePoints"
+        );
+        assert_eq!(prize_type(Some("redeemable")).unwrap(), "RedeemablePoints");
+    }
+
+    #[test]
+    fn prize_type_rejects_unknown_values_locally() {
+        assert!(prize_type(Some("points")).is_err());
     }
 
     #[test]
