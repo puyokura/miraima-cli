@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 The format follows Keep a Changelog, and this project uses Semantic Versioning.
 
+## 0.2.1 - 2026-12-01
+
+### 変更点
+
+- 数値を受けけるオプションに非数値を渡したとき、既定値へ黙ってフォールバックするのをやめ、送信前にローカルエラー（exit 2）で止めるようにした。対象は `--page` / `--per` / `--minutes` / `--step` / `--points`。
+- `--points` は負値も拒否する。`enter` は `--points` の有無で「ポイント購入」と「無料枠消費」を切り替えるため、打ち間違いが別の書き込みになる経路を塞いだ。
+- MCP 側も同じ規則にした。スキーマは型を宣言するだけで強制しないので、`integer` と書かれた引数に文字列が来た場合はローカルエラーを返す。`entry_create` は `dry_run` のプレビューより前に引数を検証する。
+
+### 新機能
+
+- なし（入力検証の修正のみ）。
+
+### 注意点
+
+- 従来は `markets --page abc` が既定ページで 200 を返していた。本版では exit 2 になり、送信も行われない。
+- `--points 0` と `--points` 省略は従来どおり無料枠モードで、正の値はポイント購入のまま。
+
 ## 0.2.0 - 2026-12-01
 
 ### 変更点

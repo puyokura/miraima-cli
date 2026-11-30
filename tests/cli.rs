@@ -434,6 +434,74 @@ fn refresh_is_not_attempted_without_a_stored_refresh_token() {
 }
 
 #[test]
+fn a_non_numeric_page_is_rejected_before_the_request() {
+    // Regression for issue #4: a typo used to fall back to the default page and
+    // still answer 200, so nothing looked wrong.
+    let dir = sandbox("page-not-a-number");
+    let mock = Mock::start(vec![]);
+    let r = run(&dir, &mock.base, &["markets", "--page", "abc"]);
+    assert_eq!(r.code, 2, "stderr={}", r.stderr);
+    assert_eq!(mock.requests().len(), 0, "must not reach the service");
+}
+
+#[test]
+fn a_non_numeric_points_value_is_rejected_before_the_write() {
+    // A typo here would otherwise switch the request from a points purchase to
+    // an allowance spend, which is a different write.
+    let dir = sandbox("points-not-a-number");
+    session_file(&dir, "test-token-value", "");
+    let mock = Mock::start(vec![]);
+    for value in ["abc", "-1", "1.5"] {
+        let r = run(
+            &dir,
+            &mock.base,
+            &[
+                "--yes",
+                "enter",
+                "--market-id",
+                "m-1",
+                "--choice-id",
+                "c-1",
+                "--points",
+                value,
+            ],
+        );
+        assert_eq!(r.code, 2, "value {value}: stderr={}", r.stderr);
+    }
+    assert_eq!(mock.requests().len(), 0);
+}
+
+#[test]
+fn valid_numeric_arguments_still_pass_through() {
+    let dir = sandbox("numbers-ok");
+    session_file(&dir, "test-token-value", "");
+    let mock = Mock::start(vec![
+        ("/user/me".into(), Route::new(200, r#"{"user":{}}"#)),
+        (
+            "/prediction-market/entries".into(),
+            Route::new(201, r#"{"predictionMarketEntry":{"id":"e"}}"#),
+        ),
+    ]);
+    let r = run(
+        &dir,
+        &mock.base,
+        &[
+            "--yes",
+            "enter",
+            "--market-id",
+            "m-1",
+            "--choice-id",
+            "c-1",
+            "--points",
+            "10",
+        ],
+    );
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let body: serde_json::Value = serde_json::from_str(&mock.writes()[0].body).expect("json body");
+    assert_eq!(body["freePoints"], "10");
+}
+
+#[test]
 fn server_error_on_write_is_classified_as_rejected() {
     let dir = sandbox("rejected");
     std::fs::write(dir.join("session.json"), r#"{"access_token":"test-token-value","refresh_token":null,"saved_at":"2026-01-01T00:00:00Z","source":"test"}"#).expect("state");

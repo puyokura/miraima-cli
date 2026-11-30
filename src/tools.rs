@@ -377,11 +377,31 @@ fn s(args: &Value, key: &str) -> Option<String> {
         .map(|x| x.to_string())
 }
 
-fn u32_arg(args: &Value, key: &str, default: u32) -> u32 {
-    arg(args, key)
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .unwrap_or(default)
+/// Read a numeric argument, keeping "absent" and "wrong type" distinct.
+///
+/// The schema advertises `integer`, but declaring a type does not enforce it:
+/// a client is free to send `"abc"`. Folding that into the default would turn a
+/// caller's mistake into a different request (for `points`, a different write).
+fn u32_arg(args: &Value, key: &str, default: u32) -> Result<u32, OpError> {
+    match arg(args, key) {
+        None => Ok(default),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(n as u32),
+            None => Err(OpError::local(format!("{key} expects an integer"))),
+        },
+    }
+}
+
+/// The same rule for an optional signed number.
+fn i64_arg(args: &Value, key: &str) -> Result<Option<i64>, OpError> {
+    match arg(args, key) {
+        None => Ok(None),
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 0 => Ok(Some(n)),
+            Some(_) => Err(OpError::local(format!("{key} must not be negative"))),
+            None => Err(OpError::local(format!("{key} expects an integer"))),
+        },
+    }
 }
 
 fn gate(args: &Value) -> bool {
@@ -402,190 +422,202 @@ pub fn call(client: &Client, params: &Value) -> Value {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let result = match name {
-        "service_version" => client.service_version(),
-        "service_status" => client.maintenance().and_then(|m| {
-            client
-                .feature_flags()
-                .map(|f| json!({ "maintenance": m, "feature_flags": f }))
-        }),
-        "me" => client.me(),
-        "markets" => client.markets(
-            u32_arg(&args, "page", 1),
-            u32_arg(&args, "per", 20),
-            s(&args, "status").as_deref(),
-        ),
-        "market" => match s(&args, "id") {
-            Some(id) => client.market(&id),
-            None => Err(OpError::local("id is required")),
-        },
-        "market_history" => match s(&args, "id") {
-            Some(id) => client.market_history(&id, s(&args, "length").as_deref().unwrap_or("1D")),
-            None => Err(OpError::local("id is required")),
-        },
-        "market_probability" => match s(&args, "id") {
-            Some(id) => client.market_probability(&id, u32_arg(&args, "minutes", 60)),
-            None => Err(OpError::local("id is required")),
-        },
-        "categories" => client.categories(),
-        "labels" => client.labels(),
-        "entries" => client.entries(
-            u32_arg(&args, "page", 1),
-            u32_arg(&args, "per", 20),
-            s(&args, "order_by").as_deref(),
-        ),
-        "sold_entries" => client.sold_entries(u32_arg(&args, "page", 1), u32_arg(&args, "per", 20)),
-        "results" => client.results(
-            u32_arg(&args, "page", 1),
-            u32_arg(&args, "per", 20),
-            arg(&args, "unclaimed_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-        ),
-        "entry_status" => match s(&args, "market_id") {
-            Some(id) => client.entry_status(&id),
-            None => Err(OpError::local("market_id is required")),
-        },
-        "rewards" => client.rewards(u32_arg(&args, "page", 1), u32_arg(&args, "per", 20)),
-        "login_bonus" => client.login_bonus(),
-        "missions" => client.missions(),
-        "streak" => client.streak(),
-        "leaderboard" => client.leaderboard(
-            s(&args, "period").as_deref().unwrap_or("all"),
-            s(&args, "category").as_deref().unwrap_or("earnedPoints"),
-            u32_arg(&args, "page", 1),
-            u32_arg(&args, "per", 20),
-        ),
-        "my_rank" => client.my_rank(s(&args, "period").as_deref().unwrap_or("all")),
-        "notices" => client.notices(),
-        "notifications" => client.notifications(u32_arg(&args, "per", 20)),
-        "faq" => client.faq(),
-        "auth_refresh" => {
-            let dry = args
-                .get("dry_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if dry {
-                Ok(json!({
-                    "dry_run": true,
-                    "would_call": crate::wire::AUTH_REFRESH_MOBILE,
-                    "refresh_token_present": client
-                        .session_snapshot()
-                        .and_then(|s| s.refresh_token)
-                        .map(|t| !t.is_empty())
-                        .unwrap_or(false),
-                    "sent": false,
-                }))
-            } else {
-                client.refresh_token()
+    // Argument types are checked here, before any arm runs: the schema is
+    // documentation, not enforcement, so a caller that sends a string where an
+    // integer is advertised must be told, not silently given a default. The
+    // closure keeps `?` usable while the arms still evaluate to a Result.
+    let result = (|| -> Result<Value, OpError> {
+        match name {
+            "service_version" => client.service_version(),
+            "service_status" => client.maintenance().and_then(|m| {
+                client
+                    .feature_flags()
+                    .map(|f| json!({ "maintenance": m, "feature_flags": f }))
+            }),
+            "me" => client.me(),
+            "markets" => client.markets(
+                u32_arg(&args, "page", 1)?,
+                u32_arg(&args, "per", 20)?,
+                s(&args, "status").as_deref(),
+            ),
+            "market" => match s(&args, "id") {
+                Some(id) => client.market(&id),
+                None => Err(OpError::local("id is required")),
+            },
+            "market_history" => match s(&args, "id") {
+                Some(id) => {
+                    client.market_history(&id, s(&args, "length").as_deref().unwrap_or("1D"))
+                }
+                None => Err(OpError::local("id is required")),
+            },
+            "market_probability" => match s(&args, "id") {
+                Some(id) => client.market_probability(&id, u32_arg(&args, "minutes", 60)?),
+                None => Err(OpError::local("id is required")),
+            },
+            "categories" => client.categories(),
+            "labels" => client.labels(),
+            "entries" => client.entries(
+                u32_arg(&args, "page", 1)?,
+                u32_arg(&args, "per", 20)?,
+                s(&args, "order_by").as_deref(),
+            ),
+            "sold_entries" => {
+                client.sold_entries(u32_arg(&args, "page", 1)?, u32_arg(&args, "per", 20)?)
             }
-        }
-        "claim_prizes_estimate" => client.claim_prizes_estimate(),
-        "sell_quote" => match s(&args, "entry_id") {
-            Some(id) => client.sell_quote(&id),
-            None => Err(OpError::local("entry_id is required")),
-        },
-        "not_headless" => Ok(json!({ "not_headless": crate::wire::NOT_HEADLESS
+            "results" => client.results(
+                u32_arg(&args, "page", 1)?,
+                u32_arg(&args, "per", 20)?,
+                arg(&args, "unclaimed_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            ),
+            "entry_status" => match s(&args, "market_id") {
+                Some(id) => client.entry_status(&id),
+                None => Err(OpError::local("market_id is required")),
+            },
+            "rewards" => client.rewards(u32_arg(&args, "page", 1)?, u32_arg(&args, "per", 20)?),
+            "login_bonus" => client.login_bonus(),
+            "missions" => client.missions(),
+            "streak" => client.streak(),
+            "leaderboard" => client.leaderboard(
+                s(&args, "period").as_deref().unwrap_or("all"),
+                s(&args, "category").as_deref().unwrap_or("earnedPoints"),
+                u32_arg(&args, "page", 1)?,
+                u32_arg(&args, "per", 20)?,
+            ),
+            "my_rank" => client.my_rank(s(&args, "period").as_deref().unwrap_or("all")),
+            "notices" => client.notices(),
+            "notifications" => client.notifications(u32_arg(&args, "per", 20)?),
+            "faq" => client.faq(),
+            "auth_refresh" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if dry {
+                    Ok(json!({
+                        "dry_run": true,
+                        "would_call": crate::wire::AUTH_REFRESH_MOBILE,
+                        "refresh_token_present": client
+                            .session_snapshot()
+                            .and_then(|s| s.refresh_token)
+                            .map(|t| !t.is_empty())
+                            .unwrap_or(false),
+                        "sent": false,
+                    }))
+                } else {
+                    client.refresh_token()
+                }
+            }
+            "claim_prizes_estimate" => client.claim_prizes_estimate(),
+            "sell_quote" => match s(&args, "entry_id") {
+                Some(id) => client.sell_quote(&id),
+                None => Err(OpError::local("entry_id is required")),
+            },
+            "not_headless" => Ok(json!({ "not_headless": crate::wire::NOT_HEADLESS
             .iter()
             .map(|(p, why)| json!({"endpoint": p, "reason": why}))
             .collect::<Vec<_>>() })),
-        // ---- writes -----------------------------------------------------
-        "entry_create" => gated(
-            &args,
-            || {
+            // ---- writes -----------------------------------------------------
+            "entry_create" => {
+                // Validate before the gate: a dry run must report a bad argument
+                // rather than echo a preview of a request the caller did not
+                // describe.
                 let market =
                     s(&args, "market_id").ok_or_else(|| OpError::local("market_id is required"))?;
                 let choice =
                     s(&args, "choice_id").ok_or_else(|| OpError::local("choice_id is required"))?;
-                client.entry_create(
-                    &market,
-                    &choice,
-                    arg(&args, "points").and_then(|v| v.as_i64()),
-                    None,
+                let points = i64_arg(&args, "points")?;
+                gated(
+                    &args,
+                    || client.entry_create(&market, &choice, points, None),
+                    Client::preview("POST", crate::wire::ENTRY_CREATE),
                 )
-            },
-            Client::preview("POST", crate::wire::ENTRY_CREATE),
-        ),
-        "entry_claim" => gated(
-            &args,
-            || match s(&args, "entry_id") {
-                Some(id) => client.entry_claim(&id),
-                None => Err(OpError::local("entry_id is required")),
-            },
-            Client::preview("POST", crate::wire::ENTRY_CLAIM),
-        ),
-        "entry_sell" => gated(
-            &args,
-            || match s(&args, "entry_id") {
-                Some(id) => client.entry_sell(&id),
-                None => Err(OpError::local("entry_id is required")),
-            },
-            Client::preview("POST", crate::wire::ENTRY_SELL),
-        ),
-        "claim_prize" => gated(
-            &args,
-            || {
-                let market =
-                    s(&args, "market_id").ok_or_else(|| OpError::local("market_id is required"))?;
-                let entry =
-                    s(&args, "entry_id").ok_or_else(|| OpError::local("entry_id is required"))?;
-                let prize_type = crate::client::prize_type(s(&args, "prize_type").as_deref())
-                    .map_err(OpError::local)?;
-                client.claim_prize(&market, &entry, prize_type)
-            },
-            Client::preview("PUT", crate::wire::CLAIM_PRIZE),
-        ),
-        "claim_all_prizes" => gated(
-            &args,
-            || client.claim_all_prizes(),
-            Client::preview("PUT", crate::wire::CLAIM_ALL_PRIZES),
-        ),
-        "login_bonus_receive" => gated(
-            &args,
-            || client.login_bonus_receive(),
-            Client::preview("POST", crate::wire::LOGIN_BONUS_RECEIVE),
-        ),
-        "mission_claim" => gated(
-            &args,
-            || client.mission_claim(u32_arg(&args, "step", 1)),
-            Client::preview("POST", crate::wire::TUTORIAL_BONUS_CLAIM),
-        ),
-        "coupon_redeem" => gated(
-            &args,
-            || match s(&args, "code") {
-                Some(code) => client.coupon_redeem(&code),
-                None => Err(OpError::local("code is required")),
-            },
-            Client::preview("POST", crate::wire::COUPON_REDEEM),
-        ),
-        "bookmark_add" => gated(
-            &args,
-            || match s(&args, "market_id") {
-                Some(id) => client.bookmark_add(&id),
-                None => Err(OpError::local("market_id is required")),
-            },
-            Client::preview("POST", crate::wire::BOOKMARK_ADD),
-        ),
-        "notifications_read" => gated(
-            &args,
-            || {
-                let ids: Vec<String> = arg(&args, "ids")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if ids.is_empty() {
-                    return Err(OpError::local("ids must not be empty"));
-                }
-                client.mark_notifications_read(&ids)
-            },
-            Client::preview("POST", crate::wire::NOTIFICATIONS_READ),
-        ),
-        _ => Err(OpError::local(format!("unknown tool: {name}"))),
-    };
+            }
+            "entry_claim" => gated(
+                &args,
+                || match s(&args, "entry_id") {
+                    Some(id) => client.entry_claim(&id),
+                    None => Err(OpError::local("entry_id is required")),
+                },
+                Client::preview("POST", crate::wire::ENTRY_CLAIM),
+            ),
+            "entry_sell" => gated(
+                &args,
+                || match s(&args, "entry_id") {
+                    Some(id) => client.entry_sell(&id),
+                    None => Err(OpError::local("entry_id is required")),
+                },
+                Client::preview("POST", crate::wire::ENTRY_SELL),
+            ),
+            "claim_prize" => gated(
+                &args,
+                || {
+                    let market = s(&args, "market_id")
+                        .ok_or_else(|| OpError::local("market_id is required"))?;
+                    let entry = s(&args, "entry_id")
+                        .ok_or_else(|| OpError::local("entry_id is required"))?;
+                    let prize_type = crate::client::prize_type(s(&args, "prize_type").as_deref())
+                        .map_err(OpError::local)?;
+                    client.claim_prize(&market, &entry, prize_type)
+                },
+                Client::preview("PUT", crate::wire::CLAIM_PRIZE),
+            ),
+            "claim_all_prizes" => gated(
+                &args,
+                || client.claim_all_prizes(),
+                Client::preview("PUT", crate::wire::CLAIM_ALL_PRIZES),
+            ),
+            "login_bonus_receive" => gated(
+                &args,
+                || client.login_bonus_receive(),
+                Client::preview("POST", crate::wire::LOGIN_BONUS_RECEIVE),
+            ),
+            "mission_claim" => {
+                let step = u32_arg(&args, "step", 1)?;
+                gated(
+                    &args,
+                    || client.mission_claim(step),
+                    Client::preview("POST", crate::wire::TUTORIAL_BONUS_CLAIM),
+                )
+            }
+            "coupon_redeem" => gated(
+                &args,
+                || match s(&args, "code") {
+                    Some(code) => client.coupon_redeem(&code),
+                    None => Err(OpError::local("code is required")),
+                },
+                Client::preview("POST", crate::wire::COUPON_REDEEM),
+            ),
+            "bookmark_add" => gated(
+                &args,
+                || match s(&args, "market_id") {
+                    Some(id) => client.bookmark_add(&id),
+                    None => Err(OpError::local("market_id is required")),
+                },
+                Client::preview("POST", crate::wire::BOOKMARK_ADD),
+            ),
+            "notifications_read" => gated(
+                &args,
+                || {
+                    let ids: Vec<String> = arg(&args, "ids")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if ids.is_empty() {
+                        return Err(OpError::local("ids must not be empty"));
+                    }
+                    client.mark_notifications_read(&ids)
+                },
+                Client::preview("POST", crate::wire::NOTIFICATIONS_READ),
+            ),
+            _ => Err(OpError::local(format!("unknown tool: {name}"))),
+        }
+    })();
     tool_result(result)
 }
 

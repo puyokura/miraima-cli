@@ -319,3 +319,42 @@ fn not_headless_tool_explains_the_blocked_paths() {
     assert!(text_of(&r).contains("applovin") || text_of(&r).contains("AppLovin"));
     assert_eq!(mock.requests().len(), 0);
 }
+
+#[test]
+fn a_non_integer_argument_is_reported_not_defaulted() {
+    // The schema says "integer", but a client can still send a string. The call
+    // must fail locally instead of running with the default value.
+    let dir = sandbox("bad-int");
+    let mock = Mock::start(vec![]);
+    let mut s = Server::start(&mock.base, dir.as_path());
+    let r = s.call(
+        "tools/call",
+        json!({"name": "markets", "arguments": {"page": "abc", "per": 1}}),
+        Duration::from_secs(10),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(text_of(&r).contains("integer"), "{}", text_of(&r));
+    assert_eq!(mock.requests().len(), 0, "must not reach the service");
+}
+
+#[test]
+fn entry_create_checks_points_before_the_dry_run_preview() {
+    // A dry run must not mask a bad argument: otherwise the caller gets a
+    // preview of a request that is not the one they described.
+    let dir = sandbox("bad-points");
+    with_token(dir.as_path());
+    let mock = Mock::start(vec![]);
+    let mut s = Server::start(&mock.base, dir.as_path());
+    for (value, needle) in [(json!("abc"), "integer"), (json!(-3), "negative")] {
+        let r = s.call(
+            "tools/call",
+            json!({"name": "entry_create", "arguments": {
+                "market_id": "m-1", "choice_id": "c-1", "points": value, "dry_run": true
+            }}),
+            Duration::from_secs(10),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(text_of(&r).contains(needle), "{}", text_of(&r));
+    }
+    assert_eq!(mock.requests().len(), 0);
+}

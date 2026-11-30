@@ -239,8 +239,25 @@ impl Args {
             .find(|(k, _)| k == name)
             .and_then(|(_, v)| v.clone())
     }
-    fn flag_u32(&self, name: &str) -> Option<u32> {
-        self.flag(name).and_then(|v| v.parse().ok())
+    /// Parse a numeric flag, keeping "absent" and "present but not a number"
+    /// distinct. Returning `Option` alone cannot express that difference, and
+    /// folding the failure into `None` turns a typo into the default value: for
+    /// `--points` that silently changes which write is sent.
+    fn num<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, String> {
+        match self.flag(name) {
+            None => Ok(None),
+            Some(raw) => raw.trim().parse::<T>().map(Some).map_err(|_| {
+                format!(
+                    "--{name} expects a number (got {len} characters)",
+                    len = raw.chars().count()
+                )
+            }),
+        }
+    }
+
+    /// A numeric flag with a default, for the options that have one.
+    fn num_or<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, String> {
+        Ok(self.num::<T>(name)?.unwrap_or(default))
     }
     fn flag_bool(&self, name: &str) -> bool {
         self.flags.iter().any(|(k, v)| k == name && v.is_none())
@@ -497,8 +514,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .reject_unknown(&["page", "per", "status"])
                 .map_err(OpError::local)?;
             c.markets(
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
                 rt.args.flag("status").as_deref(),
             )
         }
@@ -528,7 +545,10 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .args
                 .flag("id")
                 .ok_or_else(|| OpError::local("--id is required"))?;
-            c.market_probability(&id, rt.args.flag_u32("minutes").unwrap_or(60))
+            c.market_probability(
+                &id,
+                rt.args.num_or("minutes", 60u32).map_err(OpError::local)?,
+            )
         }
         "categories" => c.categories(),
         "labels" => c.labels(),
@@ -537,8 +557,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .reject_unknown(&["page", "per", "order-by"])
                 .map_err(OpError::local)?;
             c.entries(
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
                 rt.args.flag("order-by").as_deref(),
             )
         }
@@ -547,8 +567,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .reject_unknown(&["page", "per"])
                 .map_err(OpError::local)?;
             c.sold_entries(
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
             )
         }
         "results" => {
@@ -556,8 +576,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .reject_unknown(&["page", "per", "unclaimed-only"])
                 .map_err(OpError::local)?;
             c.results(
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
                 rt.args.flag_bool("unclaimed-only"),
             )
         }
@@ -576,8 +596,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .reject_unknown(&["page", "per"])
                 .map_err(OpError::local)?;
             c.rewards(
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
             )
         }
         "login-bonus" => c.login_bonus(),
@@ -593,8 +613,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                     .flag("category")
                     .as_deref()
                     .unwrap_or("earnedPoints"),
-                rt.args.flag_u32("page").unwrap_or(1),
-                rt.args.flag_u32("per").unwrap_or(20),
+                rt.args.num_or("page", 1u32).map_err(OpError::local)?,
+                rt.args.num_or("per", 20u32).map_err(OpError::local)?,
             )
         }
         "rank" => {
@@ -606,7 +626,7 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
         "notices" => c.notices(),
         "notifications" => {
             rt.args.reject_unknown(&["per"]).map_err(OpError::local)?;
-            c.notifications(rt.args.flag_u32("per").unwrap_or(20))
+            c.notifications(rt.args.num_or("per", 20u32).map_err(OpError::local)?)
         }
         "faq" => c.faq(),
         "claim-estimate" => c.claim_prizes_estimate(),
@@ -633,17 +653,17 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
                 .args
                 .flag("choice-id")
                 .ok_or_else(|| OpError::local("--choice-id is required"))?;
+            // Parsed before the write gate: a typo here decides whether this is a
+            // points purchase or an allowance spend, so it must fail loudly and
+            // before anything is sent.
+            let points: Option<i64> = rt.args.num("points").map_err(OpError::local)?;
+            if matches!(points, Some(p) if p < 0) {
+                return Err(OpError::local("--points must not be negative"));
+            }
             write_gate(
                 rt,
                 "join this market (consumes the free-entry allowance)",
-                || {
-                    c.entry_create(
-                        &market,
-                        &choice,
-                        rt.args.flag("points").and_then(|v| v.parse().ok()),
-                        None,
-                    )
-                },
+                || c.entry_create(&market, &choice, points, None),
                 Client::preview("POST", crate::wire::ENTRY_CREATE),
             )
         }
@@ -714,7 +734,8 @@ fn execute(rt: &Runtime) -> Result<Value, OpError> {
             rt.args.reject_unknown(&["step"]).map_err(OpError::local)?;
             let step = rt
                 .args
-                .flag_u32("step")
+                .num::<u32>("step")
+                .map_err(OpError::local)?
                 .ok_or_else(|| OpError::local("--step is required"))?;
             write_gate(
                 rt,
