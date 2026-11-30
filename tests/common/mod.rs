@@ -27,6 +27,10 @@ pub struct Route {
     pub status: u16,
     pub body: String,
     pub delay_ms: u64,
+    /// When set, the route answers 401 unless the request carries this bearer
+    /// value. It models a service that rejects an expired token and accepts a
+    /// freshly refreshed one, without hard-coding a call count.
+    pub require_bearer: Option<String>,
 }
 
 impl Route {
@@ -35,7 +39,14 @@ impl Route {
             status,
             body: body.to_string(),
             delay_ms: 0,
+            require_bearer: None,
         }
+    }
+
+    /// Answer 401 unless the request presents `token`.
+    pub fn requiring_bearer(mut self, token: &str) -> Self {
+        self.require_bearer = Some(token.to_string());
+        self
     }
     pub fn slow(mut self, ms: u64) -> Self {
         self.delay_ms = ms;
@@ -48,6 +59,7 @@ impl Route {
             status: 0,
             body: String::new(),
             delay_ms: 0,
+            require_bearer: None,
         }
     }
 }
@@ -140,6 +152,7 @@ fn handle(
     }
     let body = String::from_utf8_lossy(&body).to_string();
 
+    let presented_auth = authorization.clone();
     requests.lock().expect("lock").push(Req {
         method: method.clone(),
         path: path.clone(),
@@ -154,17 +167,32 @@ fn handle(
         .map(|(_, r)| r.clone())
         .unwrap_or_else(|| Route::new(404, r#"{"error":{"body":{"code":"not_found"}}}"#));
 
+    // A route that gates on a bearer rejects anything else with 401, which is
+    // what an expired token looks like from the client's side.
+    let mut status = route.status;
+    let mut body = route.body.clone();
+    if let Some(wanted) = &route.require_bearer {
+        let presented = presented_auth
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if presented != wanted {
+            status = 401;
+            body = r#"{"error":{"body":{"code":"unauthorized"}}}"#.to_string();
+        }
+    }
+
     if route.delay_ms > 0 {
         thread::sleep(std::time::Duration::from_millis(route.delay_ms));
     }
 
-    if route.status == 0 {
+    if status == 0 {
         // No status line at all: the client cannot tell success from failure.
         let _ = stream.shutdown(std::net::Shutdown::Both);
         return;
     }
 
-    let reason = match route.status {
+    let reason = match status {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
@@ -176,10 +204,10 @@ fn handle(
     };
     let response = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        route.status,
+        status,
         reason,
-        route.body.len(),
-        route.body
+        body.len(),
+        body
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();

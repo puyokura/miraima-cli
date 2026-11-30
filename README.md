@@ -87,7 +87,15 @@ service requires that type), `claim-entry`, `sell`, `claim-prize`
 
 Auth:
 
-`auth status`, `auth import-token`, `auth logout`. `import-token` takes the token from `--token` or `--stdin`, accepts an optional `--refresh-token`, and never sends the refresh value anywhere.
+`auth status`, `auth import-token`, `auth refresh`, `auth logout`. `import-token`
+takes the token from `--token` or `--stdin` and accepts an optional
+`--refresh-token`. `auth refresh` exchanges the stored refresh token for a new
+pair over `POST /auth/refresh/mobile`; the service rotates the refresh token on
+every exchange, so both values are replaced. When an authenticated request comes
+back 401 and a refresh token is stored, the client performs that exchange once
+by itself and replays the request — a 401 means the service executed nothing,
+so a write is replayed safely. Refreshes are serialised inside the process so
+concurrent requests cannot race the rotation.
 
 ### Output
 

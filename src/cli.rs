@@ -35,6 +35,7 @@ READ COMMANDS
   config init         write the default config file (never overwrites)
   auth status         token presence and length only
   auth import-token   validate then store a token (--stdin, --dry-run)
+  auth refresh        exchange the stored refresh token for a new pair
   auth logout         delete the stored session
   version             client and service version
   service-status      maintenance flag and feature flags
@@ -801,12 +802,28 @@ fn auth(rt: &Runtime) -> Result<Value, OpError> {
     match sub {
         "status" => {
             rt.args.reject_unknown(&[]).map_err(OpError::local)?;
-            Ok(match &c.session {
+            Ok(match c.session_snapshot() {
                 Some(s) => s.summary(),
                 None => {
                     json!({ "present": false, "access_token_len": 0, "refresh_token_present": false, "refresh_token_len": 0 })
                 }
             })
+        }
+        "refresh" => {
+            rt.args.reject_unknown(&[]).map_err(OpError::local)?;
+            if rt.dry_run {
+                return Ok(json!({
+                    "dry_run": true,
+                    "would_call": crate::wire::AUTH_REFRESH_MOBILE,
+                    "refresh_token_present": c
+                        .session_snapshot()
+                        .and_then(|s| s.refresh_token)
+                        .map(|t| !t.is_empty())
+                        .unwrap_or(false),
+                    "sent": false,
+                }));
+            }
+            c.refresh_token()
         }
         "import-token" => {
             rt.args

@@ -131,7 +131,12 @@ pub struct Client {
     pub config_exists: bool,
     pub session_path: PathBuf,
     pub session_source: &'static str,
-    pub session: Option<Session>,
+    /// The store is behind a lock because the MCP server may refresh the token
+    /// on one thread while another is mid-request.
+    pub session: std::sync::RwLock<Option<Session>>,
+    /// Serialises refreshes: the service rotates the refresh token on every call,
+    /// so two concurrent exchanges would leave one of them holding a dead value.
+    refresh_lock: std::sync::Mutex<()>,
 }
 
 impl Client {
@@ -146,7 +151,8 @@ impl Client {
             config_exists: false,
             session_path,
             session_source: "unknown",
-            session,
+            session: std::sync::RwLock::new(session),
+            refresh_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -164,20 +170,72 @@ impl Client {
 
     pub fn has_token(&self) -> bool {
         self.session
-            .as_ref()
-            .map(|s| !s.access_token.is_empty())
+            .read()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| !s.access_token.is_empty()))
             .unwrap_or(false)
     }
 
+    /// A copy of the stored session, for reporting only. Never printed.
+    pub fn session_snapshot(&self) -> Option<Session> {
+        self.session.read().ok().and_then(|s| s.clone())
+    }
+
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, OpError> {
-        let resp = self
+        match self
             .http
             .get(path, query)
-            .map_err(|e| OpError::from_http(e, false, path))?;
-        Ok(resp.body)
+            .map_err(|e| OpError::from_http(e, false, path))
+        {
+            Ok(resp) => Ok(resp.body),
+            Err(e) => self.retry_after_refresh(e, || {
+                self.http
+                    .get(path, query)
+                    .map_err(|err| OpError::from_http(err, false, path))
+                    .map(|r| r.body)
+            }),
+        }
+    }
+
+    /// Retry once after refreshing the token, when a 401 says it has expired.
+    ///
+    /// A 401 means the service rejected the request before doing anything, so
+    /// replaying it cannot duplicate a write. The refresh itself is serialised,
+    /// and a failure to refresh returns the original auth error instead of
+    /// masking it: the operator still needs to import a fresh token.
+    fn retry_after_refresh(
+        &self,
+        err: OpError,
+        retry: impl FnOnce() -> Result<Value, OpError>,
+    ) -> Result<Value, OpError> {
+        if err.failed != Failed::Auth || !self.has_refresh_token() {
+            return Err(err);
+        }
+        let _guard = match self.refresh_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.refresh_token().is_err() {
+            return Err(err);
+        }
+        retry()
+    }
+
+    fn has_refresh_token(&self) -> bool {
+        self.session_snapshot()
+            .and_then(|s| s.refresh_token)
+            .map(|t| !t.is_empty())
+            .unwrap_or(false)
     }
 
     fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value, OpError> {
+        match self.send_write(method, path, body) {
+            Ok(v) => Ok(v),
+            Err(e) => self.retry_after_refresh(e, || self.send_write(method, path, body)),
+        }
+    }
+
+    fn send_write(&self, method: &str, path: &str, body: &Value) -> Result<Value, OpError> {
         let resp = match method {
             "POST" => self.http.post(path, body),
             "PUT" => self.http.put(path, body),
@@ -185,6 +243,74 @@ impl Client {
         }
         .map_err(|e| OpError::from_http(e, true, path))?;
         Ok(resp.body)
+    }
+
+    /// Refresh the access token with the stored refresh token, then persist both.
+    ///
+    /// Measured flow: `POST /auth/refresh/mobile` with `{refreshToken}` returns
+    /// `{accessToken, refreshToken}`, and the refresh token is rotated on every
+    /// call, so the new pair must replace the stored one immediately.
+    pub fn refresh_token(&self) -> Result<Value, OpError> {
+        let current = self
+            .session
+            .read()
+            .ok()
+            .and_then(|s| s.clone())
+            .ok_or_else(|| OpError::auth("no session stored; nothing to refresh"))?;
+        let refresh = current
+            .refresh_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                OpError::auth("no refresh token stored; re-import one with --refresh-token")
+            })?;
+
+        // The refresh call is unauthenticated by design: the app never attaches
+        // a bearer to it, and a stale access token must not block the exchange.
+        let body = json!({ "refreshToken": refresh });
+        let resp = crate::http::Http::new(&self.config.base_url, None)
+            .post(wire::AUTH_REFRESH_MOBILE, &body)
+            .map_err(|e| OpError::from_http(e, true, wire::AUTH_REFRESH_MOBILE))?;
+
+        let access = resp
+            .body
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                OpError::local("refresh response had no accessToken; the stored pair is unchanged")
+            })?;
+        let rotated = resp
+            .body
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string());
+
+        let saved_at = crate::config::utc_timestamp();
+        let updated = Session {
+            access_token: access.to_string(),
+            refresh_token: rotated.clone().or_else(|| current.refresh_token.clone()),
+            saved_at: saved_at.clone(),
+            source: "refresh".to_string(),
+        };
+        updated.save(&self.state_path()).map_err(OpError::local)?;
+        self.http.set_token(Some(updated.access_token.clone()));
+        if let Ok(mut slot) = self.session.write() {
+            *slot = Some(updated);
+        }
+
+        Ok(json!({
+            "refreshed": true,
+            "access_token_len": access.chars().count(),
+            "refresh_token_rotated": rotated.is_some(),
+            "refresh_token_len": self
+                .session_snapshot()
+                .and_then(|s| s.refresh_token)
+                .map(|t| t.chars().count())
+                .unwrap_or(0),
+            "saved_at": saved_at,
+        }))
     }
 
     fn require_token(&self) -> Result<(), OpError> {

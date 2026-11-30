@@ -57,7 +57,7 @@ impl Response {
 pub struct Http {
     agent: ureq::Agent,
     base: String,
-    token: Option<String>,
+    token: std::sync::RwLock<Option<String>>,
 }
 
 impl fmt::Debug for Http {
@@ -65,7 +65,10 @@ impl fmt::Debug for Http {
         // Never render the token; only its presence.
         f.debug_struct("Http")
             .field("base", &self.base)
-            .field("has_token", &self.token.is_some())
+            .field(
+                "has_token",
+                &self.token.read().map(|t| t.is_some()).unwrap_or(false),
+            )
             .finish()
     }
 }
@@ -84,7 +87,7 @@ impl Http {
         Http {
             agent,
             base: base.trim_end_matches('/').to_string(),
-            token,
+            token: std::sync::RwLock::new(token),
         }
     }
 
@@ -116,7 +119,9 @@ impl Http {
         let mut req = self.agent.get(&url).header("Accept", "application/json");
         if let Some(token) = self
             .token
-            .as_deref()
+            .read()
+            .ok()
+            .and_then(|t| t.clone())
             .filter(|_| !Self::is_public_auth_path(path))
         {
             req = req.header("Authorization", format!("Bearer {token}"));
@@ -124,6 +129,16 @@ impl Http {
         match req.call() {
             Ok(mut resp) => self.decode(resp.status().as_u16(), &mut resp),
             Err(err) => Err(Self::classify(err, SendState::NotSent)),
+        }
+    }
+
+    /// Replace the token used for authenticated requests.
+    ///
+    /// The MCP server runs every tool on its own thread, so a refresh performed
+    /// on one of them must be visible to the others; the lock makes that safe.
+    pub fn set_token(&self, token: Option<String>) {
+        if let Ok(mut slot) = self.token.write() {
+            *slot = token;
         }
     }
 
@@ -149,7 +164,13 @@ impl Http {
         }
         .header("Accept", "application/json")
         .header("Content-Type", "application/json");
-        if let Some(token) = self.token.as_deref().filter(|_| token_ok) {
+        if let Some(token) = self
+            .token
+            .read()
+            .ok()
+            .and_then(|t| t.clone())
+            .filter(|_| token_ok)
+        {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
         match req.send(&payload) {

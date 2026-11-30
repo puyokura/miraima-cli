@@ -330,6 +330,109 @@ fn claim_all_uses_put_because_post_is_not_routed() {
     assert_eq!(body["pointType"], "freePoints");
 }
 
+/// Write a session file with an explicit pair, for the refresh tests.
+fn session_file(dir: &std::path::Path, access: &str, refresh: &str) {
+    let body = format!(
+        r#"{{"access_token":"{access}","refresh_token":"{refresh}","saved_at":"2026-01-01T00:00:00Z","source":"test"}}"#
+    );
+    std::fs::write(dir.join("session.json"), body).expect("state");
+}
+
+fn read_state(dir: &std::path::Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(dir.join("session.json")).expect("read state");
+    serde_json::from_str(&text).expect("state json")
+}
+
+#[test]
+fn auth_refresh_stores_the_rotated_pair() {
+    // The service rotates the refresh token on every exchange, so the stored
+    // pair must be replaced, not just the access token.
+    let dir = sandbox("refresh-rotates");
+    session_file(&dir, "stale-access", "old-refresh");
+    let mock = Mock::start(vec![(
+        "/auth/refresh/mobile".into(),
+        Route::new(
+            200,
+            r#"{"accessToken":"new-access","refreshToken":"new-refresh"}"#,
+        ),
+    )]);
+    let r = run(&dir, &mock.base, &["auth", "refresh"]);
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let out = json(&r);
+    assert_eq!(out["refreshed"], true, "{out}");
+    assert_eq!(out["refresh_token_rotated"], true, "{out}");
+    assert!(
+        !out.to_string().contains("new-access"),
+        "never print the value"
+    );
+
+    let state = read_state(&dir);
+    assert_eq!(state["access_token"], "new-access");
+    assert_eq!(state["refresh_token"], "new-refresh");
+    assert_eq!(state["source"], "refresh");
+
+    let writes = mock.writes();
+    assert_eq!(writes.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&writes[0].body).expect("json");
+    assert_eq!(body["refreshToken"], "old-refresh");
+    assert!(
+        writes[0].authorization.is_none(),
+        "the exchange must be unauthenticated"
+    );
+}
+
+#[test]
+fn auth_refresh_without_a_refresh_token_sends_nothing() {
+    let dir = sandbox("refresh-none");
+    session_file(&dir, "stale-access", "");
+    let mock = Mock::start(vec![]);
+    let r = run(&dir, &mock.base, &["auth", "refresh"]);
+    assert_eq!(r.code, 3, "stderr={}", r.stderr);
+    assert_eq!(mock.requests().len(), 0);
+}
+
+#[test]
+fn expired_token_is_refreshed_once_and_the_read_is_retried() {
+    // A 401 means nothing was executed, so replaying the read is safe.
+    let dir = sandbox("refresh-auto");
+    session_file(&dir, "stale-access", "old-refresh");
+    let mock = Mock::start(vec![
+        (
+            "/auth/refresh/mobile".into(),
+            Route::new(
+                200,
+                r#"{"accessToken":"new-access","refreshToken":"new-refresh"}"#,
+            ),
+        ),
+        (
+            "/user/me".into(),
+            // Only a freshly refreshed token is accepted, so the first read
+            // really does look expired to the client.
+            Route::new(200, r#"{"user":{"freePoints":10}}"#).requiring_bearer("new-access"),
+        ),
+    ]);
+    let r = run(&dir, &mock.base, &["account"]);
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "read, refresh, retry: {:?}", reqs);
+    assert_eq!(reqs[0].path, "/user/me");
+    assert_eq!(reqs[1].path, "/auth/refresh/mobile");
+    assert_eq!(reqs[2].path, "/user/me");
+    assert_eq!(read_state(&dir)["access_token"], "new-access");
+}
+
+#[test]
+fn refresh_is_not_attempted_without_a_stored_refresh_token() {
+    let dir = sandbox("refresh-no-auto");
+    session_file(&dir, "stale-access", "");
+    let mock = Mock::start(vec![("/user/me".into(), Route::new(401, "{}"))]);
+    let r = run(&dir, &mock.base, &["account"]);
+    assert_eq!(r.code, 3, "stderr={}", r.stderr);
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 1, "no exchange attempted: {:?}", reqs);
+    assert_eq!(reqs[0].path, "/user/me");
+}
+
 #[test]
 fn server_error_on_write_is_classified_as_rejected() {
     let dir = sandbox("rejected");

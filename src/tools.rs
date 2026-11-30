@@ -220,7 +220,7 @@ pub fn list() -> Value {
             schema(json!({}), &[]),
             false,
         ),
-        // ---- writes -----------------------------------------------------
+                // ---- writes -----------------------------------------------------
         tool(
             "entry_create",
             "Join a market. Consumes the daily free-entry allowance.",
@@ -262,6 +262,17 @@ pub fn list() -> Value {
             "sell_quote",
             "Preview the payout for selling (read-only, no state change).",
             schema(json!({"entry_id": {"type": "string"}}), &["entry_id"]),
+            false,
+        ),
+        tool(
+            "auth_refresh",
+            "Exchange the stored refresh token for a new access token pair. Changes the stored session, not account state.",
+            schema(
+                json!({
+                    "dry_run": {"type": "boolean"}
+                }),
+                &[],
+            ),
             false,
         ),
         tool(
@@ -449,6 +460,26 @@ pub fn call(client: &Client, params: &Value) -> Value {
         "notices" => client.notices(),
         "notifications" => client.notifications(u32_arg(&args, "per", 20)),
         "faq" => client.faq(),
+        "auth_refresh" => {
+            let dry = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if dry {
+                Ok(json!({
+                    "dry_run": true,
+                    "would_call": crate::wire::AUTH_REFRESH_MOBILE,
+                    "refresh_token_present": client
+                        .session_snapshot()
+                        .and_then(|s| s.refresh_token)
+                        .map(|t| !t.is_empty())
+                        .unwrap_or(false),
+                    "sent": false,
+                }))
+            } else {
+                client.refresh_token()
+            }
+        }
         "claim_prizes_estimate" => client.claim_prizes_estimate(),
         "sell_quote" => match s(&args, "entry_id") {
             Some(id) => client.sell_quote(&id),
