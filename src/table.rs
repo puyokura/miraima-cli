@@ -25,10 +25,15 @@ fn pad(s: &str, width: usize) -> String {
 /// expand the column instead.
 pub fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
     let cols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| width_of(h)).collect();
+    // Widths are measured on the escaped form, because that is what is actually
+    // printed. Measuring the raw cell counts an embedded newline as 0 columns
+    // while `single_line` prints it as the two characters `\n`, so every newline
+    // would leave the row short by two columns and shear the borders.
+    let printed = |c: &str| width_of(&single_line(c));
+    let mut widths: Vec<usize> = headers.iter().map(|h| printed(h)).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate().take(cols) {
-            widths[i] = widths[i].max(width_of(cell));
+            widths[i] = widths[i].max(printed(cell));
         }
     }
     let mut out = String::new();
@@ -158,6 +163,27 @@ fn cells_from(value: &serde_json::Value, headers: &mut Vec<String>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every printed row of a table must occupy the same number of columns.
+    #[test]
+    fn rows_with_embedded_newlines_stay_aligned() {
+        let rows = vec![
+            vec!["a".to_string(), "x".to_string()],
+            vec!["multi\nline\ncell".to_string(), "y".to_string()],
+            vec!["日本語".to_string(), "z".to_string()],
+        ];
+        let out = render(&["k", "v"], &rows);
+        let widths: Vec<usize> = out.lines().map(width_of).collect();
+        assert_eq!(
+            widths
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            1,
+            "rows disagree on width: {widths:?}"
+        );
+        assert!(out.contains("multi\\nline"), "{out}");
+    }
 
     #[test]
     fn cjk_width_counts_double() {
