@@ -501,6 +501,101 @@ fn valid_numeric_arguments_still_pass_through() {
     assert_eq!(body["freePoints"], "10");
 }
 
+/// Display width of a line, counting a full-width character as two columns.
+fn display_width(line: &str) -> usize {
+    line.chars()
+        .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
+/// Column offset of every occurrence of `marker` in display columns.
+fn marker_columns(line: &str, marker: char) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == marker {
+            out.push(col);
+        }
+        col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    out
+}
+
+/// The table lines of stdout: the separator and cell rows only.
+fn table_lines(stdout: &str) -> Vec<&str> {
+    stdout
+        .lines()
+        .filter(|l| l.starts_with('+') || l.starts_with('|'))
+        .collect()
+}
+
+#[test]
+fn table_rows_agree_on_display_width_with_cjk_and_newlines() {
+    // Regression for issue #5: a cell holding a newline was measured as 0
+    // columns but printed as the two characters `\n`, so the data row came out
+    // 18 columns wider than its borders on a real market.
+    let dir = sandbox("table-alignment");
+    session_file(&dir, "test-token-value", "");
+    // The newline must be the two characters `\n` inside the JSON value, so the
+    // raw string keeps the backslash and the response stays parseable.
+    let markets = r#"{"predictionMarkets":[
+        {"id":"m-1","title":"日本語のタイトル","description":"1行目\n2行目\n3行目","slug":"a"},
+        {"id":"m-2","title":"大谷翔平が2025年7月4日（金）のMLB公式戦において","description":"全角のみ","slug":"b"}
+    ],"meta":{"page":1,"per":2}}"#;
+    let mock = Mock::start(vec![(
+        "/prediction-market".into(),
+        Route::new(200, markets),
+    )]);
+    let r = run(&dir, &mock.base, &["--table", "markets", "--per", "2"]);
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    let lines = table_lines(&r.stdout);
+    assert!(lines.len() >= 4, "expected a bordered table: {}", r.stdout);
+
+    let widths: Vec<usize> = lines.iter().map(|l| display_width(l)).collect();
+    assert!(
+        widths.iter().all(|w| *w == widths[0]),
+        "rows disagree on display width: {widths:?}"
+    );
+
+    // And the borders must actually coincide, not merely measure the same.
+    let separators: Vec<Vec<usize>> = lines
+        .iter()
+        .filter(|l| l.starts_with('+'))
+        .map(|l| marker_columns(l, '+'))
+        .collect();
+    let pipes: Vec<Vec<usize>> = lines
+        .iter()
+        .filter(|l| l.starts_with('|'))
+        .map(|l| marker_columns(l, '|'))
+        .collect();
+    for (i, s) in separators.iter().enumerate() {
+        assert_eq!(s, &separators[0], "separator {i} differs: {s:?}");
+    }
+    for p in &pipes {
+        assert_eq!(
+            p, &separators[0],
+            "a cell row's pipe columns do not match the separators"
+        );
+    }
+}
+
+#[test]
+fn table_never_truncates_the_cell() {
+    let dir = sandbox("table-no-truncate");
+    session_file(&dir, "test-token-value", "");
+    let long = "あ".repeat(120);
+    let body =
+        format!(r#"{{"predictionMarkets":[{{"id":"m-1","title":"{long}"}}],"meta":{{"page":1}}}}"#);
+    let mock = Mock::start(vec![(
+        "/prediction-market".into(),
+        Route::new(200, body.as_str()),
+    )]);
+    let r = run(&dir, &mock.base, &["--table", "markets"]);
+    assert_eq!(r.code, 0, "stderr={}", r.stderr);
+    assert!(r.stdout.contains(&long), "the whole cell must be printed");
+    assert!(!r.stdout.contains("..."), "no ellipsis in table output");
+}
+
 #[test]
 fn server_error_on_write_is_classified_as_rejected() {
     let dir = sandbox("rejected");
